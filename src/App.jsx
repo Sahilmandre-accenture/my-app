@@ -1,4 +1,5 @@
-import { useState, useEffect, useRef, useCallback } from "react";
+import { useState, useEffect, useRef } from "react";
+import { supabase, ATTACHMENTS_BUCKET, ROWS_TABLE } from "./supabaseClient";
 
 const PHASES = ["Plan & Analyze", "Design", "Build", "Test", "Cut-over"];
 
@@ -67,26 +68,42 @@ function EditModal({ row, onSave, onClose }) {
 
   const set = (k) => (e) => setForm(f => ({ ...f, [k]: e.target.value }));
 
-  const addFiles = (files) => {
+  const [uploading, setUploading] = useState(false);
+
+  const addFiles = async (files) => {
     const allowed = ["application/pdf",
       "application/vnd.openxmlformats-officedocument.presentationml.presentation",
       "application/vnd.ms-powerpoint",
       "application/msword",
       "application/vnd.openxmlformats-officedocument.wordprocessingml.document"];
-    Array.from(files).forEach(file => {
-      if (!allowed.includes(file.type) && !file.name.match(/\.(pdf|pptx?|docx?)$/i)) return;
-      const reader = new FileReader();
-      reader.onload = (e) => {
+    const list = Array.from(files).filter(file =>
+      allowed.includes(file.type) || file.name.match(/\.(pdf|pptx?|docx?)$/i)
+    );
+    if (!list.length) return;
+    setUploading(true);
+    try {
+      for (const file of list) {
+        const path = `${form.id}/${Date.now()}_${file.name.replace(/[^\w.\-]/g, "_")}`;
+        const { error } = await supabase.storage.from(ATTACHMENTS_BUCKET).upload(path, file, { upsert: false });
+        if (error) { alert(`Upload failed: ${error.message}`); continue; }
+        const { data: pub } = supabase.storage.from(ATTACHMENTS_BUCKET).getPublicUrl(path);
         setForm(f => ({
           ...f,
-          attachments: [...f.attachments, { name: file.name, size: file.size, dataUrl: e.target.result, type: file.type }]
+          attachments: [...f.attachments, { name: file.name, size: file.size, path, url: pub.publicUrl, type: file.type }]
         }));
-      };
-      reader.readAsDataURL(file);
-    });
+      }
+    } finally {
+      setUploading(false);
+    }
   };
 
-  const removeFile = (i) => setForm(f => ({ ...f, attachments: f.attachments.filter((_, idx) => idx !== i) }));
+  const removeFile = async (i) => {
+    const att = form.attachments[i];
+    if (att?.path) {
+      await supabase.storage.from(ATTACHMENTS_BUCKET).remove([att.path]);
+    }
+    setForm(f => ({ ...f, attachments: f.attachments.filter((_, idx) => idx !== i) }));
+  };
 
   const bw = wordCount(form.ideaBrief);
   const dw = wordCount(form.ideaDetail);
@@ -145,8 +162,8 @@ function EditModal({ row, onSave, onClose }) {
               onDrop={e => { e.preventDefault(); setDragOver(false); addFiles(e.dataTransfer.files); }}
               onClick={() => fileRef.current.click()}
               style={{ border:`2px dashed ${dragOver ? "#185FA5" : "#ccc"}`, borderRadius:10, padding:"24px 16px", textAlign:"center", cursor:"pointer", background: dragOver ? "#E6F1FB" : "#fafafa", transition:"all 0.2s" }}>
-              <div style={{ fontSize:28, marginBottom:6 }}>📎</div>
-              <div style={{ color:"#555", fontSize:14 }}>Drag & drop files here, or <span style={{ color:"#185FA5", fontWeight:600 }}>browse</span></div>
+              <div style={{ fontSize:28, marginBottom:6 }}>{uploading ? "⏳" : "📎"}</div>
+              <div style={{ color:"#555", fontSize:14 }}>{uploading ? "Uploading…" : <>Drag & drop files here, or <span style={{ color:"#185FA5", fontWeight:600 }}>browse</span></>}</div>
               <div style={{ color:"#aaa", fontSize:12, marginTop:4 }}>Accepts PDF, PPTX, PPT, DOC, DOCX</div>
             </div>
             <input ref={fileRef} type="file" multiple accept=".pdf,.pptx,.ppt,.doc,.docx" style={{ display:"none" }}
@@ -363,51 +380,82 @@ export default function App() {
   const [saved, setSaved] = useState(false);
   const [search, setSearch] = useState("");
   const [filterPhase, setFilterPhase] = useState("All");
-  const saveTimer = useRef();
 
-  // Load from storage on mount
+  const flashSaved = () => {
+    setSaved(true);
+    setTimeout(() => setSaved(false), 1500);
+  };
+
+  // Load from Supabase on mount; seed table if empty
   useEffect(() => {
+    let cancelled = false;
     (async () => {
-      try {
-        const res = await window.storage.get("sdlc-rows");
-        if (res?.value) {
-          setRows(JSON.parse(res.value));
-        } else {
-          setRows(SEED_DATA);
-        }
-      } catch {
+      const { data, error } = await supabase.from(ROWS_TABLE).select("*").order("created_at", { ascending: true });
+      if (cancelled) return;
+      if (error) {
+        console.error("Load failed:", error);
         setRows(SEED_DATA);
+        return;
+      }
+      if (!data || data.length === 0) {
+        const seed = SEED_DATA.map((r, i) => ({ ...r, sort_order: i }));
+        const { error: seedErr } = await supabase.from(ROWS_TABLE).insert(seed);
+        if (seedErr) console.error("Seed failed:", seedErr);
+        setRows(seed);
+      } else {
+        setRows(data);
       }
     })();
+    return () => { cancelled = true; };
   }, []);
 
-  // Auto-save
-  const persist = useCallback((newRows) => {
-    clearTimeout(saveTimer.current);
-    saveTimer.current = setTimeout(async () => {
-      try {
-        await window.storage.set("sdlc-rows", JSON.stringify(newRows));
-        setSaved(true);
-        setTimeout(() => setSaved(false), 2000);
-      } catch {}
-    }, 600);
+  // Realtime sync — other users' changes appear live
+  useEffect(() => {
+    const channel = supabase
+      .channel("sdlc-rows-changes")
+      .on("postgres_changes", { event: "*", schema: "public", table: ROWS_TABLE }, (payload) => {
+        setRows(curr => {
+          if (!curr) return curr;
+          if (payload.eventType === "INSERT") {
+            if (curr.some(r => r.id === payload.new.id)) return curr;
+            return [...curr, payload.new];
+          }
+          if (payload.eventType === "UPDATE") {
+            return curr.map(r => r.id === payload.new.id ? payload.new : r);
+          }
+          if (payload.eventType === "DELETE") {
+            return curr.filter(r => r.id !== payload.old.id);
+          }
+          return curr;
+        });
+      })
+      .subscribe();
+    return () => { supabase.removeChannel(channel); };
   }, []);
 
-  const updateRows = (newRows) => { setRows(newRows); persist(newRows); };
-
-  const saveEdit = (form) => {
-    updateRows(rows.map(r => r.id === form.id ? form : r).concat(rows.find(r=>r.id===form.id) ? [] : [form]));
+  const saveEdit = async (form) => {
+    const exists = rows.some(r => r.id === form.id);
+    setRows(exists ? rows.map(r => r.id === form.id ? form : r) : [...rows, form]);
     setEditRow(null);
     setAddPhase(null);
+    const { error } = await supabase.from(ROWS_TABLE).upsert(form);
+    if (error) { alert(`Save failed: ${error.message}`); return; }
+    flashSaved();
   };
 
-  const saveAdd = (form) => {
-    updateRows([...rows, form]);
-    setAddPhase(null);
-  };
+  const saveAdd = (form) => saveEdit(form);
 
-  const deleteRow = (id) => {
-    if (window.confirm("Delete this sub-activity?")) updateRows(rows.filter(r => r.id !== id));
+  const deleteRow = async (id) => {
+    if (!window.confirm("Delete this sub-activity?")) return;
+    const row = rows.find(r => r.id === id);
+    setRows(rows.filter(r => r.id !== id));
+    if (row?.attachments?.length) {
+      const paths = row.attachments.map(a => a.path).filter(Boolean);
+      if (paths.length) await supabase.storage.from(ATTACHMENTS_BUCKET).remove(paths);
+    }
+    const { error } = await supabase.from(ROWS_TABLE).delete().eq("id", id);
+    if (error) alert(`Delete failed: ${error.message}`);
+    else flashSaved();
   };
 
   if (!rows) return (
